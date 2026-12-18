@@ -4,6 +4,7 @@ const SEARCH_TYPES = [
   { id: 'pricecut', label: 'Price-Cut Window', icon: '⏳', color: '#0EA5E9', bg: '#E0F2FE', desc: '50–59 days on market — right before the price-cut talk' },
   { id: 'stale', label: 'Stale Listings', icon: '📅', color: '#F59E0B', bg: '#FEF3C7', desc: '60+ days on market, or any price reduction' },
   { id: 'preforeclosure', label: 'Foreclosure / Short Sale', icon: '🏚️', color: '#EF4444', bg: '#FEE2E2', desc: 'Listed as foreclosure, bank-owned or short sale' },
+  { id: 'relisted', label: 'Relisted', icon: '🔁', color: '#8B5CF6', bg: '#EDE9FE', desc: 'Taken off the market, then put back up within a year' },
 ];
 
 const STATES = ['UT', 'TX', 'CO', 'AZ'];
@@ -14,7 +15,7 @@ const STATE_INFO = {
   AZ: { name: 'Arizona', city: 'Phoenix' },
 };
 const MAX_PER_STATE = 25;
-const MAX_PRICE = { TX: 300000, UT: 400000, CO: 400000, AZ: 400000 }; // cash-offer ceiling per market
+const MAX_PRICE = { TX: 300000, UT: 300000, CO: 300000, AZ: 300000 }; // under $300k: what an ~$80k household income can afford
 const MAX_HOA = 150;      // $/month; listings with no HOA data are kept
 
 // 50–59 days on market: the listing is about to hit the usual 60-day price-cut conversation.
@@ -40,6 +41,26 @@ export function priceHistory(listing) {
   return { original, drops, cutPct: original && listing.price < original ? (original - listing.price) / original : 0 };
 }
 
+// Relisted: an earlier listing period was taken down (removedDate) and the home went back up
+// within RELIST_DAYS. Sellers who pull a listing to wait out the market and then relist are
+// usually ready to deal. Uses RentCast's history, so it costs no extra API requests.
+export const RELIST_DAYS = 365;
+export function relistInfo(listing) {
+  const current = listing?.listedDate ? new Date(listing.listedDate).getTime() : null;
+  if (!current) return null;
+  let best = null;
+  for (const e of Object.values(listing?.history || {})) {
+    if (!e?.removedDate || !e.listedDate || e.listedDate === listing.listedDate) continue;
+    const removed = new Date(e.removedDate).getTime();
+    const gap = Math.floor((current - removed) / 86400000);
+    if (gap < 0 || gap > RELIST_DAYS) continue;
+    if (!best || removed > best.removedAt) best = { removedAt: removed, removedDate: e.removedDate.slice(0, 10), daysOff: gap, priorPrice: Number.isFinite(e.price) ? e.price : null };
+  }
+  if (!best) return null;
+  const { removedAt, ...rest } = best;
+  return rest;
+}
+
 export function daysOnMarket(listing) {
   if (Number.isFinite(listing?.daysOnMarket)) return listing.daysOnMarket;
   if (!listing?.listedDate) return null;
@@ -47,8 +68,9 @@ export function daysOnMarket(listing) {
 }
 
 // Same rubric as the daily HubSpot task: start at 5, add for time on market, cuts and distress.
-export function motivationScore(dom, ph, distressed) {
+export function motivationScore(dom, ph, distressed, relisted = false) {
   let s = 5;
+  if (relisted) s += 2;
   if (dom >= 90) s += 2; else if (dom >= 50) s += 1;
   s += Math.min(ph.drops, 2);
   if (ph.cutPct >= 0.10) s += 1;
@@ -60,17 +82,21 @@ export function categorize(listing) {
   const dom = daysOnMarket(listing);
   const ph = priceHistory(listing);
   const distressed = DISTRESS_TYPES.test(listing?.listingType || '');
+  const relist = relistInfo(listing);
   let type = null;
+  // Relisted homes count right away; everything else still needs 50+ days on market.
+  if (!relist && (dom == null || dom < 50)) return { type: null, dom, ph, distressed, relist };
   if (distressed) type = 'preforeclosure';
+  else if (relist) type = 'relisted';
   else if (dom != null && dom >= 50 && dom <= 59) type = 'pricecut';
   else if ((dom != null && dom >= 60) || ph.drops > 0) type = 'stale';
-  return { type, dom, ph, distressed };
+  return { type, dom, ph, distressed, relist };
 }
 
 const money = (n) => Number.isFinite(n) ? '$' + n.toLocaleString() : '?';
 
 export default function LeadSearch({ leads, setLeads, settings }) {
-  const [selectedTypes, setSelectedTypes] = useState(['pricecut', 'stale', 'preforeclosure']);
+  const [selectedTypes, setSelectedTypes] = useState(['pricecut', 'stale', 'preforeclosure', 'relisted']);
   const [selectedStates, setSelectedStates] = useState(settings?.activeStates || ['TX', 'UT', 'CO', 'AZ']);
   const [running, setRunning] = useState(false);
   const [results, setResults] = useState([]);
@@ -91,7 +117,8 @@ export default function LeadSearch({ leads, setLeads, settings }) {
     setRunning(true); setResults([]); setLog([]); setDone(false);
     const allResults = [];
 
-    // One RentCast request per state: SFR/townhome/2–4 unit listings 50+ days on market, ≤ $400k.
+    // One RentCast request per state: SFR/townhome/2–4 unit listings, under $300k.
+    // daysOld 0+ so relisted homes (new listing date) aren't filtered out; the 50+ day rule is applied below.
     for (const state of selectedStates) {
       const { city } = STATE_INFO[state];
       addLog(`🔍 Pulling active listings in ${city}, ${state} from RentCast...`);
@@ -99,12 +126,12 @@ export default function LeadSearch({ leads, setLeads, settings }) {
         const res = await fetch('/api/rentcast', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ city, state, daysOld: '50:*', price: `*:${MAX_PRICE[state]}`, limit: 500 }),
+          body: JSON.stringify({ city, state, daysOld: '0:*', price: `*:${MAX_PRICE[state] - 1}`, limit: 500 }),
         });
         const json = await res.json();
         if (!res.ok || json.error) { addLog(`❌ RentCast error: ${json.error || res.status}`); continue; }
 
-        const counts = { pricecut: 0, stale: 0, preforeclosure: 0 };
+        const counts = { pricecut: 0, stale: 0, preforeclosure: 0, relisted: 0 };
         const found = [];
         for (const l of json.listings || []) {
           const c = categorize(l);
@@ -118,6 +145,9 @@ export default function LeadSearch({ leads, setLeads, settings }) {
           const cut = c.ph.original && l.price < c.ph.original
             ? `${c.ph.drops || 1} price drop${c.ph.drops > 1 ? 's' : ''}: ${money(c.ph.original)} → ${money(l.price)} (−${(c.ph.cutPct * 100).toFixed(1)}%)`
             : 'No price drops';
+          const relistNote = c.relist
+            ? ` Relisted: taken off the market ${c.relist.removedDate}${c.relist.priorPrice ? ` at ${money(c.relist.priorPrice)}` : ''}, back up ${c.relist.daysOff} days later.`
+            : '';
           found.push({
             id: l.id || Date.now() + Math.random(),
             rentcast_id: l.id || '',
@@ -126,6 +156,9 @@ export default function LeadSearch({ leads, setLeads, settings }) {
             asking_price: Number.isFinite(l.price) ? l.price : null,
             days_on_market: c.dom,
             price_drops: c.ph.drops,
+            relisted: !!c.relist,
+            relist_removed_date: c.relist?.removedDate || '',
+            relist_days_off: c.relist?.daysOff ?? null,
             original_price: c.ph.original,
             listed_date: l.listedDate || '',
             listing_type: l.listingType || '',
@@ -136,9 +169,9 @@ export default function LeadSearch({ leads, setLeads, settings }) {
             listing_agent_brokerage: office.name || '',
             listing_agent_phone: agent.phone || office.phone || '',
             listing_agent_email: agent.email || '',
-            keywords: c.distressed && l.listingType ? [l.listingType] : [],
-            urgency_score: motivationScore(c.dom ?? 0, c.ph, c.distressed),
-            seller_summary: `${l.propertyType || 'Home'}${l.bedrooms ? `, ${l.bedrooms} bd` : ''}${l.bathrooms ? ` / ${l.bathrooms} ba` : ''}${l.squareFootage ? `, ${l.squareFootage.toLocaleString()} sqft` : ''}. ${cut}.`,
+            keywords: [...(c.distressed && l.listingType ? [l.listingType] : []), ...(c.relist ? ['Relisted'] : [])],
+            urgency_score: motivationScore(c.dom ?? 0, c.ph, c.distressed, !!c.relist),
+            seller_summary: `${l.propertyType || 'Home'}${l.bedrooms ? `, ${l.bedrooms} bd` : ''}${l.bathrooms ? ` / ${l.bathrooms} ba` : ''}${l.squareFootage ? `, ${l.squareFootage.toLocaleString()} sqft` : ''}. ${cut}.${relistNote}`,
             source: typeName,
             source_verified: true,
             price_cut_window: c.type === 'pricecut',
@@ -155,7 +188,7 @@ export default function LeadSearch({ leads, setLeads, settings }) {
         found.sort((a, b) => b.urgency_score - a.urgency_score || (b.days_on_market ?? 0) - (a.days_on_market ?? 0));
         const kept = found.slice(0, MAX_PER_STATE);
         allResults.push(...kept);
-        addLog(`✅ ${state}: ${json.listings?.length || 0} listings checked — ${counts.pricecut} price-cut window, ${counts.stale} stale, ${counts.preforeclosure} foreclosure/short sale${found.length > kept.length ? ` (showing top ${kept.length})` : ''}`);
+        addLog(`✅ ${state}: ${json.listings?.length || 0} listings checked — ${counts.pricecut} price-cut window, ${counts.stale} stale, ${counts.preforeclosure} foreclosure/short sale, ${counts.relisted} relisted${found.length > kept.length ? ` (showing top ${kept.length})` : ''}`);
       } catch (e) {
         addLog(`❌ Error: ${e.message}`);
       }
@@ -266,6 +299,7 @@ export default function LeadSearch({ leads, setLeads, settings }) {
                     <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 4, flexWrap: 'wrap' }}>
                       <span style={{ fontWeight: 600, fontSize: 14 }}>{lead.property_address}, {lead.city}, {lead.state}</span>
                       <span className={`badge badge-${lead.source === 'Pre-Foreclosure' ? 'red' : lead.source === 'Foreclosure / Short Sale' ? 'red' : 'amber'}`}>{lead.source}</span>
+                      {lead.relisted && <span className="badge" style={{ background: '#EDE9FE', color: '#6D28D9' }} title={`Taken off the market ${lead.relist_removed_date}, back up ${lead.relist_days_off} days later`}>🔁 Relisted</span>}
                       {lead.price_cut_window && <span className="badge" style={{ background: '#E0F2FE', color: '#0369A1' }}>⏳ Price-cut window</span>}
                       {!lead.source_verified && <span className="badge" style={{ background: '#FEF3C7', color: '#92400E' }} title="Not confirmed by the listing feed. Open the listing and check it before adding.">⚠️ Check link</span>}
                     </div>
