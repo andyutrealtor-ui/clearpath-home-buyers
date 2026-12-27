@@ -21,6 +21,7 @@ export default function LOI({ deal = {}, settings }) {
     ...fromDeal(deal),
   }));
   const [sent, setSent] = useState(false);
+  const [copied, setCopied] = useState(false);
   const [preview, setPreview] = useState(Boolean(deal.offer));
 
   const update = (k, v) => setForm(p => ({ ...p, [k]: v }));
@@ -135,9 +136,14 @@ This is a non-binding Letter of Intent only. Consult a licensed real estate
 attorney before signing any binding agreement.
 Clear Path Properties LLC  |  clearpath-home-buyers.vercel.app`;
 
-  const handleSendEmail = () => {
+  // Email links break past ~2,000 characters on Windows and the LOI is far longer,
+  // so the LOI goes on the clipboard and the email opens with a short intro.
+  const handleSendEmail = async () => {
+    try { await navigator.clipboard.writeText(generateLOI()); setCopied(true); } catch { setCopied(false); }
+    const price = Number(form.offer_price).toLocaleString();
+    const intro = `Hi ${form.seller_name || 'there'},\n\nPlease see our cash offer of $${price} for ${form.property_address}, ${form.city}, ${form.state}. The full Letter of Intent is below.\n\n`;
     const subject = `Cash Offer — ${form.property_address}, ${form.city}, ${form.state} | Clear Path Properties LLC`;
-    window.open(`mailto:${form.seller_email || ''}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(generateLOI())}`);
+    window.open(`mailto:${form.seller_email || ''}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(intro)}`);
     setSent(true);
   };
 
@@ -274,7 +280,9 @@ Clear Path Properties LLC  |  clearpath-home-buyers.vercel.app`;
 
           {sent && (
             <div style={{ padding: 12, background: '#D1FAE5', borderRadius: 8, fontSize: 13, color: '#059669', fontWeight: 500 }}>
-              ✅ Email client opened — review and hit send!
+              {copied
+                ? '✅ Email opened and LOI copied. Click below the intro, press Ctrl+V to paste the LOI, then send.'
+                : '✅ Email opened. Click Copy LOI, paste it below the intro, then send.'}
             </div>
           )}
           {!form.seller_email && form.offer_price && (
