@@ -1,5 +1,5 @@
 import React from 'react';
-import { emptyComp, arvFromComps, compWarnings, money } from '../dealMath';
+import { emptyComp, arvFromComps, compWarnings, crossCheck, money } from '../dealMath';
 
 const COMP_CONDITIONS = [
   { id: 'inferior', label: 'Worse', hint: 'Comp was in worse shape than the subject after repairs' },
@@ -16,8 +16,17 @@ export default function ARVTool({ deal, setDeal, setPage }) {
   const result = arvFromComps(comps, Number(deal.sqft));
   const warnings = compWarnings(comps, Number(deal.sqft));
 
+  const check = crossCheck({ ...deal, arv: result.mid });
+  const fullAddress = [deal.address, deal.city, [deal.state, deal.zip].filter(Boolean).join(' ')].filter(Boolean).join(', ');
+  const sites = [
+    { id: 'zillow', name: 'Zillow', estLabel: 'Zestimate', vs: check.zillowVsArv, url: `https://www.zillow.com/homes/${encodeURIComponent(fullAddress)}_rb/` },
+    // Redfin has no address link, so search for the home's Redfin page.
+    { id: 'redfin', name: 'Redfin', estLabel: 'Redfin Estimate', vs: check.redfinVsArv, url: `https://www.google.com/search?q=${encodeURIComponent(`site:redfin.com ${fullAddress}`)}` },
+  ];
+  const pct = (v) => (v == null ? '—' : `${v > 0 ? '+' : ''}${Math.round(v * 100)}%`);
+
   const useInMAO = () => {
-    setDeal(d => ({ ...d, arv: result.mid }));
+    setDeal(d => ({ ...d, arv: result.mid, asking: d.asking || Number(d.zillowList) || Number(d.redfinList) || '' }));
     setPage('mao');
   };
 
@@ -98,6 +107,40 @@ export default function ARVTool({ deal, setDeal, setPage }) {
           {warnings.map((w, i) => <div key={i}>⚠️ {w}</div>)}
         </div>
       )}
+
+      {/* Zillow / Redfin cross-check */}
+      <div className="card" style={{ marginBottom: 20 }}>
+        <div className="card-header"><h2 style={{ fontSize: 15, fontWeight: 700 }}>🔎 Zillow &amp; Redfin Cross-Check</h2></div>
+        <div className="card-body">
+          <div style={{ overflowX: 'auto' }}>
+            <table className="table">
+              <thead><tr><th>Source</th><th>List price</th><th>Estimated value</th><th>vs. your ARV</th><th></th></tr></thead>
+              <tbody>
+                {sites.map(s => (
+                  <tr key={s.id}>
+                    <td style={{ fontWeight: 600 }}>{s.name}</td>
+                    <td><input className="form-input" style={{ width: 130 }} type="number" aria-label={`${s.name} list price`} value={deal[`${s.id}List`] ?? ''} onChange={e => update(`${s.id}List`, e.target.value)} placeholder="Not listed" /></td>
+                    <td><input className="form-input" style={{ width: 130 }} type="number" aria-label={s.estLabel} value={deal[`${s.id}Est`] ?? ''} onChange={e => update(`${s.id}Est`, e.target.value)} placeholder={s.estLabel} /></td>
+                    <td>{pct(s.vs)}</td>
+                    <td>{deal.address
+                      ? <a className="btn btn-outline btn-sm" href={s.url} target="_blank" rel="noopener noreferrer">{s.id === 'zillow' ? 'Open Zillow ↗' : 'Find on Redfin ↗'}</a>
+                      : <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>Enter address above</span>}</td>
+                  </tr>
+                ))}
+                <tr style={{ background: 'var(--gray-100)' }}>
+                  <td style={{ fontWeight: 700 }}>Your sold comps</td><td>—</td>
+                  <td style={{ fontWeight: 700 }}>{result.mid ? `${money(result.mid)} ARV` : 'Add comps above'}</td><td>—</td><td></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          {check.notes.map((n, i) => <div key={i} style={{ marginTop: 10, padding: 10, background: '#FEF3C7', borderRadius: 8, fontSize: 13, color: '#92400E' }}>⚠️ {n}</div>)}
+          {check.agrees && <div style={{ marginTop: 10, padding: 10, background: '#D1FAE5', borderRadius: 8, fontSize: 13, color: '#065F46' }}>✅ Your ARV is within 10% of the site estimates.</div>}
+          <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 10 }}>
+            Site estimates are rough values for the home today, not after repairs. They check your ARV but never change it.
+          </div>
+        </div>
+      </div>
 
       {/* Result */}
       {result.count >= 1 && result.mid ? (

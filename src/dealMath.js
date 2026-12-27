@@ -80,3 +80,20 @@ export function calcMAO({ arv, repairs = 0, fee = 10000, pct = 70 }) {
   if (!(a > 0)) return null;
   return a * (Number(pct) / 100) - (Number(repairs) || 0) - (Number(fee) || 0);
 }
+
+// Compare the comps-based ARV with Zillow's and Redfin's own estimates. Those are
+// rough as-is values, so they only sanity-check the ARV; they never change it.
+export function crossCheck({ arv, zillowList, zillowEst, redfinList, redfinEst }) {
+  const n = (v) => (Number(v) > 0 ? Number(v) : null);
+  const a = n(arv), ze = n(zillowEst), re = n(redfinEst), zl = n(zillowList), rl = n(redfinList);
+  const ests = [ze, re].filter(Boolean);
+  const siteAvg = ests.length ? ests.reduce((x, y) => x + y, 0) / ests.length : null;
+  const vsArv = (e) => (a && e ? (e - a) / a : null);
+  const notes = [];
+  if (zl && rl && zl !== rl) notes.push(`List prices don't match (Zillow ${money(zl)}, Redfin ${money(rl)}). One site may be out of date — confirm with the agent.`);
+  if (ze && re && Math.abs(ze - re) / Math.min(ze, re) > 0.10) notes.push(`Zillow and Redfin are ${Math.round(Math.abs(ze - re) / Math.min(ze, re) * 100)}% apart, so neither estimate is reliable here. Lean on your comps.`);
+  const gap = a && siteAvg ? (a - siteAvg) / siteAvg : null;
+  if (gap != null && gap > 0.10) notes.push(`Your ARV is ${Math.round(gap * 100)}% above the site estimates. That can be right if the home needs work, but make sure your comps are truly similar and not nicer.`);
+  if (gap != null && gap < -0.10) notes.push(`Your ARV is ${Math.round(-gap * 100)}% below the site estimates. A repaired home is rarely worth less than today's estimate — check your comps.`);
+  return { siteAvg, gap, zillowVsArv: vsArv(ze), redfinVsArv: vsArv(re), notes, agrees: gap != null && !notes.length };
+}
